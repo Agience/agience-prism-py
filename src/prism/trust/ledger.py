@@ -28,7 +28,7 @@ MANTLE_APPLIES = frozenset({"origin_session", "origin_page", "operator"})
 
 #: The ledger's entry kinds. `drop_key` is retired (an old one still verifies and applies nothing).
 ENTRY_KINDS = frozenset({"grant", "edge.add", "edge.remove", "root", "drop_key", "root.retire",
-                         "job_grant", "root.confirm_empty"})
+                         "job_grant", "root.confirm_empty", "key"})
 
 #: The hash before entry 1, and the version of the envelope each entry hash is taken over.
 GENESIS = "0" * 64
