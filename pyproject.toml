@@ -52,6 +52,8 @@ Issues = "https://github.com/Agience/agience-prism-py/issues"
 # through `prism.crystal_model` — the crystal contract's common ground, in this package's
 # dependency-free base, so the CLI has no cross-repo import to arrange.
 prism = "prism.cli:main"
+# One Claude Code session as an agent in Agience (prism/bridge): messages, operators, wake-up.
+agience-bridge = "prism.bridge.cli:main"
 
 [project.optional-dependencies]
 # The runtime surfaces. Each names only what its own modules import: asking for one must not drag in
@@ -64,6 +66,7 @@ host = ["fastapi>=0.110", "uvicorn[standard]>=0.27", "httpx>=0.27", "pyjwt[crypt
 server = ["mcp[cli]>=1.6.0,<2", "httpx>=0.27"]                   # prism.server — MCP scaffold
 cli = ["cryptography>=42", "httpx>=0.27"]                        # the `prism` command
 vector = ["numpy>=1.24"]                                         # prism.vector — unit/cosine primitives
+bridge = ["mcp[cli]>=1.6.0,<2", "keyring>=24", "cryptography>=42"]  # agience-bridge: serve, key store, sign-in
 
 # The wire — sixteen modules: reach · plane · streams · carriers · frames · propagation ·
 # mcp_bridge · schema · demurrage · minting · settlement · pump · minhash · error_threshold ·
@@ -87,7 +90,7 @@ vector = ["numpy>=1.24"]                                         # prism.vector 
 # away rather than an archaeology.
 wire = ["numpy>=1.24", "cryptography>=42"]
 
-all = ["agience-prism[trust,host,server,cli,vector,wire]"]
+all = ["agience-prism[trust,host,server,cli,vector,wire,bridge]"]
 dev = ["agience-prism[all]", "pytest>=8.0", "pytest-asyncio>=0.24", "ruff>=0.4"]
 
 [tool.setuptools.packages.find]

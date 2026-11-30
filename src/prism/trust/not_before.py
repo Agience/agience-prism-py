@@ -20,6 +20,13 @@ and does not count as a good poll. So is a verified one that is not current (rev
 no `iat`, one issued more than `STALE_SECONDS` ago or ahead of the clock beyond `SKEW_SECONDS`, and
 one older than the last document accepted (kept in the state file too), so a captured document
 replayed later keeps no poller fresh.
+
+`refusal` says why a token is refused: `NO_IAT`, `STALE` (this poller has no fresh bounds, so it
+cannot tell, and nobody need have signed out) or `SIGNED_OUT` (issued before its bound). A caller
+words its answer from it, so a stale poller never tells a person to sign in again. Before it fails
+closed on stale bounds it reads them once, now, at most once every `POLL_SECONDS`. A poll that
+fails, or one that starts later than twice `POLL_SECONDS` after the last (a starved thread under
+load), is logged as a warning.
 """
 from __future__ import annotations
 
@@ -40,6 +47,8 @@ STALE_SECONDS = float(os.getenv("AGIENCE_NOT_BEFORE_STALE_SECONDS", "120"))
 #: How far ahead of this clock a bounds document's `iat` may be.
 SKEW_SECONDS = float(os.getenv("AGIENCE_NOT_BEFORE_SKEW_SECONDS", "30"))
 _MAX_ANSWER = 4 * 1024 * 1024
+#: Why `refusal` refuses a token.
+NO_IAT, STALE, SIGNED_OUT = "no_iat", "stale", "signed_out"
 
 
 def _verify(token: str) -> dict:
@@ -92,8 +101,12 @@ class NotBefore:
         self._last_good: Optional[float] = None
         self._state_path = state_path if state_path is not None else _default_state_path()
         self._lock = threading.Lock()
-        #: Held by the one caller that reads the bounds before the first poll has landed.
+        #: Held by the one caller that reads the bounds itself (first use, or stale bounds).
         self._first_poll = threading.Lock()
+        #: `time.monotonic()` of the last read a caller made itself, so stale bounds are read at
+        #: most once every `POLL_SECONDS` from the request path.
+        self._last_try: Optional[float] = None
+        self._last_start: Optional[float] = None
         self._load()
         self._listeners: List[Callable[[Optional[str]], None]] = []
         self._thread: Optional[threading.Thread] = None
@@ -169,7 +182,8 @@ class NotBefore:
         try:
             token = self._fetch(url)
         except Exception as exc:                                 # noqa: BLE001 — keep last known
-            log.debug("Origin's sign-in bounds could not be read (%s)", type(exc).__name__)
+            log.warning("Origin's sign-in bounds could not be read (%s); this poll is skipped",
+                        type(exc).__name__)
             return []
         try:
             claims = self._verify(token)
@@ -190,31 +204,48 @@ class NotBefore:
             return []
         return self.apply(claims)
 
-    def refused(self, claims: dict) -> bool:
-        """Was this token issued before its person's bound, or everyone's? Also true for a token
-        with no `iat`, and for every token while this poller has no fresh bounds."""
+    def _stale(self) -> bool:
+        return self._last_good is None or time.monotonic() - self._last_good > STALE_SECONDS
+
+    def refusal(self, claims: dict) -> Optional[str]:
+        """Why this token is refused, or None: `NO_IAT` for a token with no `iat`, `STALE` while
+        this poller has no fresh bounds, `SIGNED_OUT` for one issued before its person's bound or
+        everyone's."""
         iat = claims.get("iat")
         if not isinstance(iat, (int, float)):
-            return True
-        if not self._origin or _test_mode():
-            pass                                  # no Origin: nothing to enforce
-        else:
-            if self._last_good is None:
-                # Never polled: the poller starts on first use, so the first token a process sees
-                # after its start was refused while that first poll was still in flight (2026-11-10,
-                # BUG-032: Iris refused every persona's first call after a Chorus restart). Read
-                # the bounds once, now, before deciding; a poll that fails still fails closed.
-                with self._first_poll:
-                    if self._last_good is None:
-                        self.poll_once()
-            if self._last_good is None or time.monotonic() - self._last_good > STALE_SECONDS:
-                return True                       # fail closed until a fresh poll
+            return NO_IAT
+        if self._origin and not _test_mode() and self._stale():
+            # Never polled, or the last good poll is too old: read the bounds once, now, before
+            # deciding. The poller starts on first use, so the first token after a start was
+            # refused while that first poll was in flight (2026-11-10, BUG-032); and a poll thread
+            # starved under load left every call refused for minutes (B-1326). One caller reads,
+            # at most once every POLL_SECONDS; a read that fails still fails closed.
+            with self._first_poll:
+                now = time.monotonic()
+                if self._stale() and (self._last_try is None
+                                      or now - self._last_try >= POLL_SECONDS):
+                    self._last_try = now
+                    self.poll_once()
+            if self._stale():
+                return STALE
         sub = str(claims.get("sub") or "")
         with self._lock:
             if self._all is not None and iat < self._all:
-                return True
+                return SIGNED_OUT
             nb = self._by_sub.get(sub)
-            return nb is not None and iat < nb
+            return SIGNED_OUT if nb is not None and iat < nb else None
+
+    def refused(self, claims: dict) -> bool:
+        """Whether this token is refused, for any reason `refusal` gives."""
+        return self.refusal(claims) is not None
+
+    def _starting(self, now: float) -> None:
+        """A poll of the thread starts at `now`: warn when it is later than twice POLL_SECONDS
+        after the last one started."""
+        last, self._last_start = self._last_start, now
+        if last is not None and now - last > 2 * POLL_SECONDS:
+            log.warning("the sign-in bounds poll is late: %.0f s since the last, every %.0f s "
+                        "expected", now - last, POLL_SECONDS)
 
     def start(self) -> None:
         """Poll in a daemon thread, every `POLL_SECONDS`. Idempotent."""
@@ -223,6 +254,7 @@ class NotBefore:
 
         def run():
             while not self._stop.is_set():
+                self._starting(time.monotonic())
                 self.poll_once()
                 self._stop.wait(POLL_SECONDS)
 
@@ -252,6 +284,11 @@ def shared(origin_uri: Optional[str] = None) -> NotBefore:
 def refused(claims: dict) -> bool:
     """Whether Origin's published sign-in bounds end a token with these claims."""
     return shared().refused(claims)
+
+
+def refusal(claims: dict) -> Optional[str]:
+    """Why Origin's published sign-in bounds end a token with these claims, or None."""
+    return shared().refusal(claims)
 
 
 def reset_for_tests() -> None:

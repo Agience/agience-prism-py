@@ -33,7 +33,7 @@ The command surface:
             (validated + sha-stamped via ``prism.crystal_model.crystal_artifact``) or a
             bundle ({"manifest": …, "content": …}, sha stamped over the canonical
             payload) — and POST it to Mantle, authed by the SDK's token conventions
-            (``AGIENCE_TOKEN``, else ``AGIENCE_API_KEY``).
+            (``AGIENCE_TOKEN``).
 
 Config comes from ``prism.config`` (canonical names: MANTLE_URI, KEYS_DIR). The HTTP
 boundary is the two module functions ``_http_get`` / ``_http_post`` — one seam, so tests
@@ -68,9 +68,8 @@ EXIT_OK, EXIT_ERROR, EXIT_POLICY, EXIT_GAP = 0, 1, 3, 4
 # ── the HTTP boundary (one seam — tests replace these two functions) ─────────
 
 def _token() -> Optional[str]:
-    """The SDK's token conventions: AGIENCE_TOKEN (delegation/connection token,
-    prism.host), else AGIENCE_API_KEY (prism.server)."""
-    return os.getenv("AGIENCE_TOKEN") or os.getenv("AGIENCE_API_KEY") or None
+    """The token Agience issues: AGIENCE_TOKEN."""
+    return os.getenv("AGIENCE_TOKEN") or None
 
 
 def _headers(token: Optional[str]) -> Dict[str, str]:
@@ -345,7 +344,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     token = _token()
     if not token:
-        print("prism publish: no credential — set AGIENCE_TOKEN (or AGIENCE_API_KEY); "
+        print("prism publish: no credential — set AGIENCE_TOKEN; "
               "publishing writes to Mantle and must be authed")
         return EXIT_ERROR
 

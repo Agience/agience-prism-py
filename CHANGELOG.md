@@ -6,6 +6,26 @@ All notable changes to `agience-prism` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-11-29
+
+### Added
+- `NotBefore.refusal` says why a token is refused: `NO_IAT`, `STALE` (this poller has no fresh bounds) or `SIGNED_OUT` (issued before its bound). A caller words its answer from it, so stale bounds never tell a person to sign in again. `refused` is true for any of the three.
+
+### Fixed
+- When the sign-in bounds are stale, a caller reads them once before it refuses a token, at most once every `POLL_SECONDS`, so a poll thread starved under load leaves no call refused for minutes.
+- A bounds poll that fails, or that starts more than twice `POLL_SECONDS` after the last, is logged as a warning.
+
+## [0.1.12] - 2026-11-24
+
+### Added
+- `agience bridge`: send and read messages, list operators, and wait for a reply.
+- Bridge sign-in: a window key, session approval and a delegated token exchange.
+
+### Fixed
+- The bridge key thumbprint is taken over canonical UTF-8 JSON.
+- The server answers on its public host when it runs behind a proxy; the token is read from `AGIENCE_TOKEN`.
+- The trust ledger records the key kind.
+
 ## [0.1.11] - 2026-11-10
 
 ### Fixed
@@ -91,7 +111,7 @@ All notable changes to `agience-prism` are recorded here. The format follows
 
 ### Added
 - A persona admits a platform service calling it: a service JWT addressed to the persona and signed by an enrolled key (`ServerAuth.verify_platform_service`) reaches it as a service (`request_service_caller`), with no person to act for, so only operations a persona opens to platform services answer it. Every such caller was refused at the door.
-- `prism.trust.sealing`: a secret sealed to the one key that will use it (RSA-OAEP-256 wrapping an AES-256-GCM key), bound to its context (the recipient's key id, the secret, the card it was released for). It opens only with that key, for that use.
+- `prism.trust.sealing`: a secret sealed to the one key that will use it (RSA-OAEP-256 wrapping an AES-256-GCM key), bound to its context (the recipient's key id, the secret, the artifact it was released for). It opens only with that key, for that use.
 - A chorus persona may hold its own key pair (`<name>.private.pem`, `service_identity.PERSONA_NAMES`, `load_persona_identity`) and makes its delegation exchange signed with it (`ServerAuth.sign_exchange_jwt`), so Origin can prove which persona the delegation is for. Every persona signed as the shared `chorus` identity and named itself in a claim.
 - A persona keeps the caller's own credential (`ServerAuth.request_caller_token`) beside the delegation it exchanged it for — a person's access token or a grant key, never a delegation addressed to it — so a call it makes to another persona carries what that persona accepts. A persona forwarded its own delegation, which every other persona refuses.
 - A persona's inbound auth carries a grant key (`agk_…`, bare or artifact-scoped) to the store as-is: its grants are the whole of what it may do, and Mantle decides every call. A persona called with one tried to exchange it at Origin, was refused, and answered 401, so nothing could run on a key a person issued (an agent, a timer). `prism.trust.server_auth.is_grant_key` names the shape.

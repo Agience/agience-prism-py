@@ -43,7 +43,6 @@ def keys_dir(tmp_path, monkeypatch):
     kd = tmp_path / "keys"
     monkeypatch.setenv("KEYS_DIR", str(kd))
     monkeypatch.delenv("AGIENCE_TOKEN", raising=False)
-    monkeypatch.delenv("AGIENCE_API_KEY", raising=False)
     return kd
 
 

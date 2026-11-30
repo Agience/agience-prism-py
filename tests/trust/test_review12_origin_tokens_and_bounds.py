@@ -196,3 +196,58 @@ def test_the_last_accepted_iat_survives_a_restart(tmp_path, monkeypatch):
                                  verify=lambda d: d, state_path=str(tmp_path / "nb.json"))
     again.poll_once()
     assert again._last_good is None
+
+
+def test_a_refusal_says_whether_the_bounds_are_stale_or_its_person_signed_out(tmp_path,
+                                                                             monkeypatch):
+    """B-1326: a poll thread starved under load left the bounds stale, and every call was refused
+    as signed out. A stale refusal is named apart from a sign-out, so the caller can say so."""
+    from prism.trust import not_before
+    now = time.time()
+    nb, _ = _poller(tmp_path, [{"seq": 1, "iat": now, "entries": [
+        {"seq": 1, "sub": "p-gone", "not_before": now + 10}]}], monkeypatch)
+    assert nb.refusal(_claims()) is None
+    assert nb.refusal(_claims(sub="p-gone")) == not_before.SIGNED_OUT
+    nb._last_good = time.monotonic() - not_before.STALE_SECONDS - 1
+    assert nb.refusal(_claims()) == not_before.STALE        # Origin silent: stale, not signed out
+    c = _claims()
+    c.pop("iat")
+    assert nb.refusal(c) == not_before.NO_IAT
+
+
+def test_stale_bounds_are_read_again_before_a_refusal_at_most_once_a_poll(tmp_path, monkeypatch):
+    """B-1326: stale bounds are read once, now, before failing closed, so a late poll thread does
+    not refuse every call; the read is made at most once every POLL_SECONDS."""
+    from prism.trust import not_before
+    docs = [{"seq": 1, "iat": time.time(), "entries": []}]
+    nb, urls = _poller(tmp_path, docs, monkeypatch)
+    nb.poll_once()
+    nb._last_good = time.monotonic() - not_before.STALE_SECONDS - 1
+    docs.append({"seq": 2, "iat": time.time(), "entries": []})
+    assert nb.refusal(_claims()) is None                    # read again, fresh, accepted
+    assert len(urls) == 2
+    nb._last_good = time.monotonic() - not_before.STALE_SECONDS - 1
+    assert nb.refusal(_claims()) == not_before.STALE        # within POLL_SECONDS: no second read
+    assert len(urls) == 2
+
+
+def test_a_late_or_skipped_poll_warns(tmp_path, monkeypatch, caplog):
+    """B-1326: the poll's cadence under load is logged: a failed read and a late poll warn."""
+    import logging
+    from prism.trust import not_before
+
+    def fail(url):
+        raise OSError("down")
+
+    nb = not_before.NotBefore("https://origin.test", fetch=fail, verify=lambda d: d,
+                              state_path=str(tmp_path / "nb.json"))
+    with caplog.at_level(logging.WARNING, logger=not_before.__name__):
+        nb.poll_once()
+    assert "skipped" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=not_before.__name__):
+        nb._starting(100.0)
+        nb._starting(100.0 + not_before.POLL_SECONDS)       # on time
+        assert "late" not in caplog.text
+        nb._starting(100.0 + 4 * not_before.POLL_SECONDS)   # a starved thread
+    assert "late" in caplog.text
