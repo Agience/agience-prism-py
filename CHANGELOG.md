@@ -6,6 +6,21 @@ All notable changes to `agience-prism` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-06
+
+### Added
+- `prism.trust.rules.link_mask(held)`: what a link may conduct for a writer holding `held`: those actions less Share and Admin, and nothing without Share. `History.link_adder(src, dst)` names who added a link.
+- `prism.trust.rules.GRANT_KEY`: the actor kind of a grant key Origin minted, which Mantle presents for the agent acting on it. The key's id is the actor and its member grants (`prism.trust.reach.KEY_MEMBER`, held as `grant`) are what `Reach` gives it; it is one of `MANTLE_HELD`, so it changes no grant without the person's proof.
+- `prism.trust.identity`: one identity-provider contract for every service. A provider is one config block; `provider_for` builds it. It decodes a token against a key the caller resolved (signature, issuer, audience, expiry), maps the principal to a person or an agent with a stable user id per tenant and subject and the groups its groups claim lists, and declares capability flags named by open standard (discovery, groups, SCIM, token exchange, ID-JAG, private_key_jwt, DPoP, CIBA, acr step-up, back-channel logout, Shared Signals). Origin, generic OIDC and one vendor adapter implement it; the adapter keys a person by the user id its access tokens and sign-ins share.
+
+### Changed
+- `trust.reach.Reach.has_any_action` and `effective_actions` refuse an action under a deny that reaches the resource from a container: up its creation chain whatever each edge conducts, or down an edge that carries the action (`Reach.denied_at`). Before, only a deny held on the resource itself refused them.
+- Ships unchanged from 0.1.12 in the 202611.30 platform release.
+
+### Fixed
+- The operator's restatement of an existing link conducts what `link_mask` gives over its adder's actions, never Share or Admin. A restatement with no mask, which conducted every action, is refused wherever the co-signer can name the adder.
+- The `host` extra caps opentelemetry-api below 1.46, whose keyword-only `get_logger` breaks every request through fastapi's request telemetry.
+
 ## [0.1.12] - 2026-11-29
 
 ### Added

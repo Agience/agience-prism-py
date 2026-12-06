@@ -59,7 +59,11 @@ agience-bridge = "prism.bridge.cli:main"
 # The runtime surfaces. Each names only what its own modules import: asking for one must not drag in
 # the others, or the split is cosmetic.
 trust = ["python-jose[cryptography]>=3.3", "cryptography>=42"]   # prism.trust — sign/verify, keys
-host = ["fastapi>=0.110", "uvicorn[standard]>=0.27", "httpx>=0.27", "pyjwt[crypto]>=2.8"]
+# opentelemetry-api is not imported here, but fastapi's request telemetry passes `get_logger` its
+# version and provider positionally, and opentelemetry-api 1.46 takes them by keyword only: every
+# request through a fastapi that carries that telemetry raises TypeError against 1.46.
+host = ["fastapi>=0.110", "uvicorn[standard]>=0.27", "httpx>=0.27", "pyjwt[crypto]>=2.8",
+        "opentelemetry-api<1.46"]
 # Capped below mcp 2: `create_server` builds `mcp.server.fastmcp.FastMCP`, which mcp 2.x replaced
 # with `mcp.server.mcpserver.MCPServer`. Lifting the cap means porting `prism/server/server.py` to
 # that API; `tests/server/test_create_server_actually_builds.py` is where the coupling is pinned.

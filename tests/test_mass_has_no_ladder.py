@@ -27,7 +27,7 @@ def test_prism_mass_exposes_NONE_of_the_retired_ladder_names():
     back = [n for n in RETIRED if getattr(mass, n, None) is not None]
     assert not back, (
         "the claim ladder is back in prism.mass: %s. Mass is COUNTED, not looked up — "
-        "`prism.attestation` counts independent origins attesting. [John, 2026-08-03: \"I expect "
+        "`prism.attestation` counts independent origins attesting. [\"I expect "
         "things like the claim ladder to be ripped out.\"]" % back)
 
 

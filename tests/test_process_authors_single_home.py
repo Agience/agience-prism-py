@@ -108,5 +108,5 @@ def test_every_member_is_pinned_because_live_rows_depend_on_it():
 def test_a_person_is_not_a_process():
     """The negative direction, which the membership test above cannot give: a human subject must
     answer False, or `principal_artifact` mints a foundation entity for a person."""
-    for sub in ("john@ikailo.com", "", None, "ember", "canon", "sage"):
+    for sub in ("person@example.com", "", None, "ember", "canon", "sage"):
         assert not is_process_author(sub), sub
