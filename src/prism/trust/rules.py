@@ -45,10 +45,6 @@ class History:
         entry body as JSON text)."""
         raise NotImplementedError
 
-    def link_adder_shares(self, rc: Reach, src: str, dst: str) -> bool:
-        """Whoever added the edge src -> dst holds share or admin on src."""
-        raise NotImplementedError
-
     def link_adder(self, src: str, dst: str) -> str:
         """Whoever added the edge src -> dst, or "" (unknown)."""
         raise NotImplementedError
@@ -146,6 +142,10 @@ _MAX_ID = 128
 
 #: States that mean a grant confers nothing.
 _ACTIVE = "active"
+#: A grant or revoke request: it confers nothing until applied (`_request`).
+_REQUESTED = "requested"
+#: A request withdrawn or turned down; it confers nothing.
+_REFUSED = "refused"
 
 
 class EntryRefused(Exception):
@@ -683,6 +683,23 @@ def _held_grant_allowed(rc: Reach, ctx: Context, prior: Optional[Grant], new: Gr
             and rc.gone(new.resource_id))
 
 
+def _request(rc: Reach, actor: str, prior: Optional[Grant], new: Grant) -> Optional[str]:
+    """A grant or revoke request (`requested`) and its withdrawal (`refused`) confer nothing, so
+    they are co-signed on any token: a request for anyone who reaches some action on the resource,
+    and a withdrawal for the one who asked. Applying a request (`active`, or `applied` for a
+    revoke) is a grant change like any other, decided by the rules after this one."""
+    if prior is None and new.state == _REQUESTED:
+        if rc.effective_actions(actor, new.resource_id):
+            return "one who reaches the resource asks for a change to it"
+        raise EntryRefused("a request is made by one who reaches some action on the resource")
+    if (prior is not None and prior.state == _REQUESTED and new.state == _REFUSED
+            and actor == prior.created_by
+            and (prior.resource_id, prior.grantee_id, prior.grantee_type) == (
+                new.resource_id, new.grantee_id, new.grantee_type)):
+        return "the one who asked withdraws the request"
+    return None
+
+
 def _known_server(name: str) -> bool:
     return _platform().known_server(name)
 
@@ -773,6 +790,10 @@ def _decide_grant(rc: Reach, ctx: Context, b: dict) -> Optional[str]:
             raise EntryRefused("the resource was deleted at Origin; nothing is granted on it", 409)
         if prior.effect == "deny" and ctx.kind in MANTLE_HELD:
             return None
+    if not ctx.bootstrap and ctx.kind != "background":
+        asked = _request(rc, actor, prior, new)
+        if asked:
+            return asked
     # A withdrawal undoes Mantle's own failed write, bound to that entry's actor, credential and
     # window and decided again against what the actor holds now; an entry made in the session is
     # confirmed when appended and is never withdrawn.
@@ -1226,12 +1247,7 @@ def _conducts_existing_link(rc: Reach, ctx: "Context", b: dict) -> bool:
     prior = rc.r.edge(b["src"], b["dst"])
     if prior is None or prior["origin"] or not _same_mask(prior["propagate"], []):
         return False
-    history = _history(ctx)
-    try:
-        adder = history.link_adder(b["src"], b["dst"])
-    except NotImplementedError:
-        # A co-signer that cannot name the adder restates as it did: with no mask, on Share.
-        return b["propagate"] is None and history.link_adder_shares(rc, b["src"], b["dst"])
+    adder = _history(ctx).link_adder(b["src"], b["dst"])
     mask = link_mask(a for a in ACTIONS if adder and rc.reaches(adder, b["dst"], a))
     return bool(mask) and b["propagate"] is not None and _same_mask(b["propagate"], mask)
 

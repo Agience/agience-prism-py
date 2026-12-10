@@ -41,7 +41,7 @@ def _token(pem, **claims):
 # ── the factory and the block ────────────────────────────────────────────────────────────────────
 
 def test_each_kind_is_built_from_its_block_and_an_unknown_one_is_refused():
-    assert {"oidc", "origin"} <= set(I.known_kinds())
+    assert {"oidc", "origin"} < set(I.known_kinds())
     assert provider_for({"issuer": "https://idp.example"}).kind == "oidc"
     assert provider_for({"provider": "origin", "issuer": "https://origin.example"}).kind == "origin"
     with pytest.raises(ProviderError, match="unknown identity provider"):
@@ -116,10 +116,17 @@ def test_each_provider_reads_an_agent_its_own_way():
 
 # ── no vendor outside its adapter ────────────────────────────────────────────────────────────────
 
+#: The kinds that name a standard or a role rather than a provider: any OIDC issuer, Origin itself, and
+#: an organization's provider (an org with authorization servers and a management API).
+GENERIC_KINDS = ("oidc", "origin", "org")
+
+
 def test_each_adapter_is_named_only_in_its_own_module_and_imports_no_vendor_library():
-    """An adapter's kind is its module's name; no other module of prism names it, and no module
-    imports a library by an adapter's name."""
-    adapters = [k for k in I.known_kinds() if k not in ("oidc", "origin")]
+    """Every kind is its module's name. An adapter for one provider (any kind but the generic ones) is
+    named in no other module of prism, and no module imports a library by an adapter's name."""
+    for kind in I.known_kinds():
+        assert (SRC / "trust" / "identity" / f"{kind}.py").exists(), kind
+    adapters = [k for k in I.known_kinds() if k not in GENERIC_KINDS]
     for kind in adapters:
         own = SRC / "trust" / "identity" / f"{kind}.py"
         assert own.exists(), kind

@@ -174,6 +174,12 @@ class ReplicaView(Protocol):
 
     def grants_on(self, resource_id: str) -> List[Grant]: ...
 
+    #: Optional, both together: `grants_held_by` cut to grants on `resource_ids`, read as one
+    #: query, and the number of grants `grantee_id` holds. A replica offering them has a subject
+    #: with many grants read by the cut (`Reach.reach_grant`).
+    # def grants_held_by_on(self, grantee_id: str, resource_ids: Iterable[str]) -> List[Grant]
+    # def grants_held_count(self, grantee_id: str) -> int
+
     def grant(self, grant_id: str) -> Optional[Grant]: ...
 
     def origin_parents(self, node_id: str) -> List[Tuple[str, Any]]: ...
@@ -220,6 +226,14 @@ class MemoryReplica:
 
     def grants_on(self, resource_id):
         return [g for g in self.grants.values() if g.resource_id == resource_id]
+
+    def grants_held_by_on(self, grantee_id, resource_ids):
+        on = {str(i) for i in resource_ids}
+        return [g for g in self.grants.values()
+                if g.grantee_id == grantee_id and str(g.resource_id or "") in on]
+
+    def grants_held_count(self, grantee_id):
+        return sum(1 for g in self.grants.values() if g.grantee_id == grantee_id)
 
     def grant(self, grant_id):
         return self.grants.get(grant_id)
@@ -275,6 +289,10 @@ ORIGIN_WALK_CEILING = 10_000
 
 class OriginChainUnterminated(RuntimeError):
     pass
+
+
+#: Above this many grants held, a verdict reads only the subject's grants above its node.
+CUT_READ_AT = 200
 
 
 class Reach:
@@ -377,17 +395,32 @@ class Reach:
     # key's subject is the key's id, and its grants are its members (held as `grant`), bounded by
     # its issuer now (`_held`): what the key acts with. A person's id is never a key's, so a
     # person's reach is the same either way.
-    def grants(self, subject: str, *, not_issued_by: Optional[str] = None) -> List[Grant]:
-        return [g for g in self._held(subject)
+    #
+    # `on`, when given, names the only resources whose grants are read: a question about one node
+    # needs only the grants on the nodes its walks can meet (`_above`), and reading those alone
+    # keeps the read the size of the node's ancestry, not of everything the subject holds.
+    def grants(self, subject: str, *, not_issued_by: Optional[str] = None,
+               on: Optional[frozenset] = None) -> List[Grant]:
+        return [g for g in self._held(subject, on)
                 if g.grantee_type in ("user", KEY_MEMBER) and _active(g)
                 and not (not_issued_by and g.created_by == not_issued_by)]
 
-    def _held(self, subject: str) -> List[Grant]:
-        """The grants `subject` holds. A grant key acts for the person who minted it, so it holds
-        no more than they do now (Mantle's `grant_key_service._as_held_now`): each allow member is
-        cut to the actions its issuer holds on its resource now, and the issuer's denies are the
-        key's too. A key whose issuer the replica does not know carries no allow."""
-        rows = list(self.r.grants_held_by(str(subject)))
+    def _held_by(self, grantee_id: str, on: Optional[frozenset]) -> List[Grant]:
+        if on is None:
+            return list(self.r.grants_held_by(grantee_id))
+        read = getattr(self.r, "grants_held_by_on", None)
+        if read is not None:
+            return list(read(grantee_id, on))
+        return [g for g in self.r.grants_held_by(grantee_id)
+                if g.resource_id and str(g.resource_id) in on]
+
+    def _held(self, subject: str, on: Optional[frozenset] = None) -> List[Grant]:
+        """The grants `subject` holds (on `on` only, when given). A grant key acts for the person
+        who minted it, so it holds no more than they do now (Mantle's
+        `grant_key_service._as_held_now`): each allow member is cut to the actions its issuer
+        holds on its resource now, and the issuer's denies are the key's too. A key whose issuer
+        the replica does not know carries no allow."""
+        rows = self._held_by(str(subject), on)
         if not any(g.grantee_type == KEY_MEMBER for g in rows):
             return rows
         issuer = self._issuer(str(subject))
@@ -401,7 +434,7 @@ class Reach:
                 g = replace(g, actions=frozenset(g.actions) & now)
             out.append(g)
         if issuer and issuer != str(subject):
-            out += [g for g in self.r.grants_held_by(issuer)
+            out += [g for g in self._held_by(issuer, on)
                     if g.grantee_type == "user" and mask_of(g).is_deny]
         return out
 
@@ -423,9 +456,59 @@ class Reach:
                     not_issued_by: Optional[str] = None) -> Optional[str]:
         """The id of the grant by which `subject` reaches `node_id` for `action` (the first allow
         met walking up from the node), or None when it does not reach it. `reaches` is this,
-        read as a yes or no."""
+        read as a yes or no. A subject holding more than `CUT_READ_AT` grants has only its grants
+        on the nodes the walks can meet read (`_above`), where the replica counts and cuts its
+        reads; any other reads them all, which costs fewer reads than the walk up front."""
+        issuer = self._issuer(str(subject))
+        if self._cut(subject) or (issuer and issuer != str(subject) and self._cut(issuer)):
+            # A key is cut too when its issuer holds many grants: its members are each read
+            # against what the issuer holds. Each node's edges are read once across the walks.
+            rc = Reach(_ReadOnce(self.r, str(subject)), self.platform)
+            on = rc._above(str(node_id), action)
+            allow, deny = rc._allow_deny(subject, action, not_issued_by, on=on)
+            return rc._reach_by(str(node_id), action, allow, deny)
         allow, deny = self._allow_deny(subject, action, not_issued_by)
         return self._reach_by(str(node_id), action, allow, deny)
+
+    def _cut(self, subject: str) -> bool:
+        """Does a question about `subject` read only the grants its answer needs? Where the
+        replica counts and cuts its grant reads and `subject` holds more than `CUT_READ_AT`. The
+        count is read once per subject for the life of this `Reach`; either way the answer is the
+        same, so a count that moves meanwhile changes only what is read."""
+        if (getattr(self.r, "grants_held_count", None) is None
+                or getattr(self.r, "grants_held_by_on", None) is None):
+            return False
+        counts = self.__dict__.setdefault("_counts", {})
+        if subject not in counts:
+            counts[subject] = self.r.grants_held_count(str(subject))
+        return counts[subject] > CUT_READ_AT
+
+    def _above(self, node_id: str, action: str) -> Optional[frozenset]:
+        """Every node `_reach_by` can meet walking up from `node_id` for `action`: the edges that
+        conduct it and each creation edge, whatever it conducts. The deny walk covers that set and
+        the allow walk (`cone`) is inside it, so a grant on any other node changes no verdict.
+        None when the walk does not close within the ceiling: the caller reads every grant."""
+        first = str(node_id)
+        seen, frontier = {first}, [first]
+        try:
+            while frontier:
+                nxt = []
+                for node in frontier:
+                    above = [str(src) for src, mask in self.r.parents(node)
+                             if src and propagates(mask, action)]
+                    parent = self.origin_parent(node)
+                    if parent and parent[0]:
+                        above.append(str(parent[0]))
+                    for src in above:
+                        if src not in seen:
+                            seen.add(src)
+                            if len(seen) > ORIGIN_WALK_CEILING:
+                                return None
+                            nxt.append(src)
+                frontier = nxt
+        except Exception:  # noqa: BLE001 — a malformed walk: read every grant, as before
+            return None
+        return frozenset(seen)
 
     def reaches_many(self, subject: str, node_ids: Iterable[str], action: str) -> Dict[str, bool]:
         """`reaches` for many nodes and one action, as one question (a page of members): the
@@ -437,12 +520,12 @@ class Reach:
         allow, deny = rc._allow_deny(subject, action, None)
         return {i: rc._reach_by(i, action, allow, deny) is not None for i in ids}
 
-    def _allow_deny(self, subject: str, action: str, not_issued_by: Optional[str]
-                    ) -> Tuple[Dict[str, str], set]:
+    def _allow_deny(self, subject: str, action: str, not_issued_by: Optional[str],
+                    on: Optional[frozenset] = None) -> Tuple[Dict[str, str], set]:
         """The resources the subject's live grants allow `action` on (each to the first such
-        grant's id) and those its denies carrying `action` sit on."""
+        grant's id) and those its denies carrying `action` sit on (on `on` only, when given)."""
         allow, deny = {}, set()
-        for g in self.grants(subject, not_issued_by=not_issued_by):
+        for g in self.grants(subject, not_issued_by=not_issued_by, on=on):
             if not g.resource_id:
                 continue
             m = mask_of(g)
@@ -504,7 +587,8 @@ class Reach:
         node, up its creation chain whatever each edge conducts, or up any edge that carries
         `action` (`diamond.Reach(deny=True)` in Mantle, walked from the other end). It beats every
         allow, a direct one included."""
-        deny = {str(g.resource_id) for g in self.grants(subject)
+        on = self._above(str(node_id), action) if self._cut(str(subject)) else None
+        deny = {str(g.resource_id) for g in self.grants(subject, on=on)
                 if g.resource_id and mask_of(g).is_deny and mask_of(g).carries(action)}
         return self._denied_by(str(node_id), action, deny)
 
@@ -574,7 +658,8 @@ class Reach:
     def _direct(self, subject: str, resource_id: str) -> List[Mask]:
         # An invite is no principal's grant until claimed (`lattice_api` reads it the same way),
         # and an artifact's grant is read only at its exchange.
-        return [mask_of(g) for g in self._held(str(subject))
+        on = frozenset({str(resource_id)}) if self._cut(str(subject)) else None
+        return [mask_of(g) for g in self._held(str(subject), on)
                 if g.resource_id == resource_id and _active(g)
                 and g.grantee_type not in ("invite", "artifact")]
 
@@ -775,6 +860,12 @@ class _ReadOnce:
         if self._held is None:
             self._held = list(self._r.grants_held_by(grantee_id))
         return self._held
+
+    def grants_held_by_on(self, grantee_id, resource_ids):
+        if grantee_id == self._subject and self._held is not None:
+            on = {str(i) for i in resource_ids}
+            return [g for g in self._held if g.resource_id and str(g.resource_id) in on]
+        return self._r.grants_held_by_on(grantee_id, resource_ids)
 
     def _edges_into(self, node_id: str) -> List[Tuple[str, Any, bool]]:
         node_id = str(node_id)

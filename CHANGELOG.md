@@ -6,6 +6,17 @@ All notable changes to `agience-prism` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-09
+
+### Added
+- `prism.trust.identity.ciba`: step-up approval by OpenID CIBA, poll mode. `Backchannel.request` asks a person to approve one action (a login hint, a binding message, RFC 9396 authorization details), and `poll` and `wait` settle it as approved (with the token response), denied or timed out, by CIBA Core section 11. A provider that offers CIBA gives one with `backchannel(http, client_auth)` at its `backchannel_endpoints`; `ciba_memory.MemoryCibaIssuer` is a fake issuer for tests.
+- `IdentityProvider.session_revoked(token, key)`: for a provider that offers Shared Signals, the subject and time a Security Event Token's CAEP session-revoked event names (`SessionRevoked`), its subject read from an `iss_sub`, `opaque` or complex subject identifier.
+- `IdentityProvider.credential_changed(token, key)`: for a provider that offers Shared Signals, the subject, time, credential type and change type a Security Event Token's CAEP credential-change event names (`CredentialChanged`), checked and read as `session_revoked` reads its event.
+- `prism.trust.identity.agent_credentials`: how an agent or service proves itself to an identity provider and holds its token by its key. `client_assertion` makes a private_key_jwt client assertion (RFC 7523); `dpop_proof` makes a DPoP proof (RFC 9449) for one request. On the service side, `verify_dpop_proof` checks a proof against its request (method, URL, time window, one use of its `jti`, the access token's hash) and returns the key's RFC 7638 thumbprint, and `require_bound` refuses a token bound by `cnf.jkt` that comes without a proof from that key.
+
+### Fixed
+- The operator's restatement of an existing link conducts what `link_mask` gives over its adder's actions, never Share or Admin. A restatement with no mask, which conducted every action, is refused. `History.link_adder_shares` is gone.
+
 ## [0.1.13] - 2026-12-06
 
 ### Added

@@ -18,6 +18,18 @@ through this contract, never through a provider's own library. A provider is one
 - what else it offers: `capabilities`, flags named after the open standard each stands for, so any
   provider that speaks the standard is used the same way.
 
+A provider that offers `CIBA` takes step-up approvals: `backchannel(http, client_auth)` returns a
+`ciba.Backchannel` at its two endpoints (`backchannel_endpoints`: a block's
+`backchannel_authentication_endpoint` and `token_endpoint`, or the adapter's own), which asks a
+person to approve one action on their device and polls for the answer (approved, denied, timed out).
+`MemoryCibaIssuer` (in `.ciba_memory`) is a fake issuer that answers the same way.
+
+A provider that offers `SHARED_SIGNALS` sends Security Event Tokens (RFC 8417) to a receiver.
+`session_revoked(token, key)` reads one: when it carries the CAEP session-revoked event, it returns
+the subject whose session ended and when, so the receiver ends that person's sign-ins.
+`credential_changed(token, key)` reads the CAEP credential-change event the same way: the subject,
+when, and which credential changed how, so the receiver can end the sign-ins that credential made.
+
 A provider that offers `AGENT_DIRECTORY` keeps a directory of agents beside its people.
 `directory(http, token=...)` returns its `AgentDirectory`: each Agience agent is one `AgentRecord`
 there, keyed by its artifact id and owned by its person, put, removed and given keys along with
@@ -84,6 +96,32 @@ class Principal:
     groups: Tuple[str, ...] = ()
 
 
+#: The CAEP event a provider's Shared Signals transmitter sends when a person's session ends.
+SESSION_REVOKED = "https://schemas.openid.net/secevent/caep/event-type/session-revoked"
+
+
+@dataclass(frozen=True)
+class SessionRevoked:
+    """A provider ended `subject`'s session at `at` (epoch seconds)."""
+    subject: str
+    at: float
+
+
+#: The CAEP event a provider's Shared Signals transmitter sends when a person's credential changes.
+CREDENTIAL_CHANGE = "https://schemas.openid.net/secevent/caep/event-type/credential-change"
+
+
+@dataclass(frozen=True)
+class CredentialChanged:
+    """A provider changed `subject`'s credential at `at` (epoch seconds): `credential_type` (for
+    example "password" or "fido2-roaming") and `change_type` ("create", "revoke", "update" or
+    "delete"), each "" when the event names none."""
+    subject: str
+    at: float
+    credential_type: str = ""
+    change_type: str = ""
+
+
 def user_id_for(tenant: str, subject: str) -> str:
     return str(uuid.uuid5(USER_NAMESPACE, f"{tenant}\n{subject}"))
 
@@ -132,6 +170,11 @@ class AgentDirectory(Protocol):
         id for it, the same id for the same ref."""
         ...
 
+    def find(self, ref: str) -> Optional[str]:
+        """The provider's id for the agent kept for `ref`, or None: how a removed artifact's agent
+        is found, since the artifact is gone."""
+        ...
+
     def remove_agent(self, provider_agent_id: str) -> None:
         """Remove the agent; one already gone is not an error."""
         ...
@@ -176,6 +219,31 @@ class IdentityProvider:
         does not offer `AGENT_DIRECTORY`."""
         return None
 
+    def directory_grant(self) -> Optional[Tuple[str, str]]:
+        """The token endpoint and scope a service's client-credentials grant uses to reach the
+        agent directory, or None when the provider has no directory."""
+        return None
+
+    def backchannel_endpoints(self) -> Tuple[str, str]:
+        """The CIBA backchannel authentication endpoint and token endpoint: the block's
+        `backchannel_authentication_endpoint` and `token_endpoint`. Raises when the block names none."""
+        auth = str(self.config.get("backchannel_authentication_endpoint") or "")
+        token = str(self.config.get("token_endpoint") or "")
+        if not (auth and token):
+            raise ProviderError("CIBA needs the block's backchannel_authentication_endpoint and token_endpoint")
+        return auth, token
+
+    def backchannel(self, http: Any, client_auth: Callable[[str], Mapping[str, str]], *,
+                    clock: Optional[Callable[[], float]] = None) -> Optional[Any]:
+        """A `ciba.Backchannel` at this provider over `http` (a `ciba.FormTransport`), the client
+        authenticated by `client_auth`, or None when the provider does not offer `CIBA`."""
+        if not self.offers(Capability.CIBA):
+            return None
+        from .ciba import Backchannel
+
+        auth, token = self.backchannel_endpoints()
+        return Backchannel(auth, token, http, client_auth, **({"clock": clock} if clock else {}))
+
     def decode(self, token: str, key: Mapping[str, Any], *, audience: Optional[str] = None,
                verify_aud: Optional[bool] = None) -> Dict[str, Any]:
         """The token's claims, checked against `key`: signature, issuer, expiry, and the audience
@@ -191,6 +259,60 @@ class IdentityProvider:
     def subject_of(self, claims: Mapping[str, Any]) -> Optional[str]:
         sub = claims.get("sub")
         return str(sub) if sub else None
+
+    def session_revoked(self, token: str, key: Mapping[str, Any], *,
+                        audience: Optional[str] = None) -> Optional[SessionRevoked]:
+        """The session a Security Event Token from this provider says ended, or None when the
+        provider offers no `SHARED_SIGNALS` or the token carries no session-revoked event for a
+        subject of this issuer. The token is checked as `decode` checks any (signature, issuer,
+        audience); one that fails raises."""
+        read = self._signal(token, key, SESSION_REVOKED, audience)
+        return SessionRevoked(subject=read[0], at=read[1]) if read else None
+
+    def credential_changed(self, token: str, key: Mapping[str, Any], *,
+                           audience: Optional[str] = None) -> Optional[CredentialChanged]:
+        """The credential change a Security Event Token from this provider reports, or None when
+        the provider offers no `SHARED_SIGNALS` or the token carries no credential-change event for
+        a subject of this issuer. The token is checked as `session_revoked` checks it."""
+        read = self._signal(token, key, CREDENTIAL_CHANGE, audience)
+        if not read:
+            return None
+        sub, at, event = read
+        return CredentialChanged(subject=sub, at=at,
+                                 credential_type=str(event.get("credential_type") or ""),
+                                 change_type=str(event.get("change_type") or ""))
+
+    def _signal(self, token: str, key: Mapping[str, Any], event_type: str,
+                audience: Optional[str]) -> Optional[Tuple[str, float, Mapping[str, Any]]]:
+        """The subject, time and body of the `event_type` event in a Security Event Token, or
+        None when the provider offers no `SHARED_SIGNALS`, the token carries no such event, or
+        its subject is not of this issuer. A token `decode` refuses raises."""
+        if not self.offers(Capability.SHARED_SIGNALS):
+            return None
+        claims = self.decode(token, key, audience=audience)
+        events = claims.get("events")
+        event = events.get(event_type) if isinstance(events, dict) else None
+        if not isinstance(event, dict):
+            return None
+        sub = self._signal_subject(event.get("subject") or claims.get("sub_id"))             or self.subject_of(claims)
+        at = event.get("event_timestamp", claims.get("iat"))
+        if not sub or isinstance(at, bool) or not isinstance(at, (int, float)):
+            return None
+        return sub, float(at), event
+
+    def _signal_subject(self, ident: Any) -> Optional[str]:
+        """The subject a Shared Signals subject identifier (RFC 9493) names at this issuer: an
+        `iss_sub` of this issuer, an `opaque` id, or the `user` of a complex subject."""
+        if not isinstance(ident, dict):
+            return None
+        if isinstance(ident.get("user"), dict):
+            return self._signal_subject(ident["user"])
+        fmt = ident.get("format")
+        if fmt == "iss_sub" and ident.get("iss") == self.issuer and ident.get("sub"):
+            return str(ident["sub"])
+        if fmt == "opaque" and ident.get("id"):
+            return str(ident["id"])
+        return None
 
     def kind_of(self, claims: Mapping[str, Any]) -> str:
         """"person" unless the provider's claims say the subject is an agent."""
@@ -257,6 +379,7 @@ def known_kinds() -> Tuple[str, ...]:
     return tuple(sorted(_KINDS))
 
 
-__all__ = ["ALGORITHMS", "USER_NAMESPACE", "AgentDirectory", "AgentRecord", "Capability", "DirectoryError",
+__all__ = ["ALGORITHMS", "USER_NAMESPACE", "AgentDirectory", "AgentRecord", "CREDENTIAL_CHANGE", "Capability",
+           "CredentialChanged", "DirectoryError",
            "IdentityProvider", "Principal", "ProviderError", "TokenSource", "Transport", "known_kinds",
-           "provider_for", "register", "user_id_for"]
+           "SESSION_REVOKED", "SessionRevoked", "provider_for", "register", "user_id_for"]

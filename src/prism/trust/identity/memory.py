@@ -13,14 +13,14 @@ from . import AgentRecord, DirectoryError
 
 
 class MemoryDirectory:
-    """The agent directory in a dict, read back through `agents`, `credentials` and `id_for`."""
+    """The agent directory in a dict, read back through `agents`, `credentials` and `find`."""
 
     def __init__(self) -> None:
         self.agents: Dict[str, AgentRecord] = {}
         self.credentials: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._by_ref: Dict[str, str] = {}
 
-    def id_for(self, ref: str) -> Optional[str]:
+    def find(self, ref: str) -> Optional[str]:
         """The provider id kept for `ref`, or None."""
         return self._by_ref.get(ref)
 
