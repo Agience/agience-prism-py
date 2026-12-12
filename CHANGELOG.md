@@ -6,6 +6,11 @@ All notable changes to `agience-prism` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-12
+
+### Changed
+- `prism.trust.reach`: share and admin conduct down creation edges. `Reach.has_any_action` and `Reach.effective_actions` count an action held on the resource or reaching it: share and admin up its creation chain (each creation edge carrying the action, a deny on the way refusing), never down a secondary edge or a link; every other action through the cone. `Reach.holds` answers one action.
+
 ## [0.1.14] - 2026-12-09
 
 ### Added

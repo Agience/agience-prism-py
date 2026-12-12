@@ -41,6 +41,11 @@ ACTIONS: Tuple[str, ...] = (
     "create", "read", "update", "delete", "evict", "invoke", "add", "share", "admin",
 )
 _INDEX = {a: i for i, a in enumerate(ACTIONS)}
+#: The actions that conduct down creation edges only (architecture §51; Mantle's
+#: `grant_service.CREATION_ONLY`): a root's owner shares and administers what was made inside it,
+#: and placing an artifact in a container gives the container's holders no authority over its
+#: grants.
+CREATION_ONLY = frozenset({"share", "admin"})
 _ACTION_BITS = (1 << len(ACTIONS)) - 1
 _ALLOW_BIT = 1 << len(ACTIONS)
 
@@ -663,13 +668,44 @@ class Reach:
                 if g.resource_id == resource_id and _active(g)
                 and g.grantee_type not in ("invite", "artifact")]
 
+    # `grant_service._direct`: an action is held by an allow on the resource or reaching it, share
+    # and admin only up its creation chain (`CREATION_ONLY`), every other action through the cone.
+    def holds(self, subject: str, resource_id: str, action: str) -> bool:
+        resource_id = str(resource_id)
+        if any(m.allows(action) for m in self._direct(subject, resource_id)):
+            return True
+        if action not in CREATION_ONLY:
+            return self.reaches(subject, resource_id, action)
+        try:
+            nodes = list(self.chain(resource_id, action))
+        except Exception:  # noqa: BLE001 — a malformed chain authorizes nothing
+            return False
+        # Only the grants on the chain can decide it, so a subject holding many grants has only
+        # those read (`_cut`).
+        on = frozenset(nodes) if self._cut(str(subject)) else None
+        allow, deny = set(), set()
+        for g in self.grants(subject, on=on):
+            if not g.resource_id:
+                continue
+            m = mask_of(g)
+            if m.is_deny and m.carries(action):
+                deny.add(str(g.resource_id))
+            elif m.allows(action):
+                allow.add(str(g.resource_id))
+        for node in nodes:
+            if node in deny:
+                return False
+            if node in allow:
+                return True
+        return False
+
     def has_any_action(self, subject: str, resource_id: str, *actions: str) -> bool:
         if not subject or self.gone(str(resource_id)):
             return False
         masks = self._direct(subject, resource_id)
         if any(m.is_deny and m.carries(a) for m in masks for a in actions):
             return False
-        if not any(m.allows(a) for m in masks for a in actions):
+        if not any(self.holds(subject, resource_id, a) for a in actions):
             return False
         return not any(self.denied_at(subject, resource_id, a) for a in actions)
 
@@ -677,15 +713,13 @@ class Reach:
     def effective_actions(self, subject: str, resource_id: str) -> frozenset:
         if not subject or self.gone(str(resource_id)):
             return frozenset()
-        masks = self._direct(subject, resource_id)
-        held = set()
-        for m in masks:
-            if m.is_allow:
-                held |= m.actions
-        for m in masks:
+        denied = set()
+        for m in self._direct(subject, resource_id):
             if m.is_deny:
-                held -= m.actions
-        return frozenset(a for a in held if not self.denied_at(subject, str(resource_id), a))
+                denied |= m.actions
+        return frozenset(a for a in ACTIONS
+                         if a not in denied and self.holds(subject, resource_id, a)
+                         and not self.denied_at(subject, str(resource_id), a))
 
     # -- Origin's own, on top of the port -----------------------------------------------------
 
