@@ -42,13 +42,52 @@ namespace would re-key every outside user.
 """
 from __future__ import annotations
 
+import collections
 import enum
+import json
+import threading
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Protocol, Tuple, runtime_checkable
 
 #: Signature algorithms a provider's tokens may use.
 ALGORITHMS = ("RS256", "RS384", "RS512", "ES256")
+#: How many built keys `decode` keeps (oldest out): one per key and algorithm an issuer signs with.
+KEYS_KEPT = 64
+_BUILT: "collections.OrderedDict[Tuple[str, str], Any]" = collections.OrderedDict()
+_BUILT_LOCK = threading.Lock()
+
+
+def _built_key(key: Mapping[str, Any], token: str) -> Any:
+    """`key` built for the algorithm the token's header names, once per key and algorithm: building an RSA
+    key from its JWK costs more than checking the signature, so a key is built once and reused for every
+    token it checks, and a rotated key is a new entry. A header that cannot be read, an algorithm outside
+    ALGORITHMS or a key that will not build is answered with the key as given, so jose refuses it as before."""
+    from jose import jwk, jwt
+
+    try:
+        alg = jwt.get_unverified_header(token).get("alg")
+    except Exception:
+        return dict(key)
+    if alg not in ALGORITHMS:
+        return dict(key)
+    k = (json.dumps(dict(key), sort_keys=True, default=str), alg)
+    with _BUILT_LOCK:
+        hit = _BUILT.get(k)
+        if hit is not None:
+            _BUILT.move_to_end(k)
+            return hit
+    try:
+        built = jwk.construct(dict(key), alg)
+    except Exception:
+        return dict(key)
+    with _BUILT_LOCK:
+        _BUILT[k] = built
+        while len(_BUILT) > KEYS_KEPT:
+            _BUILT.popitem(last=False)
+    return built
+
+
 #: The namespace of every outside user's id. Never change it: it would re-key every outside user.
 USER_NAMESPACE = uuid.UUID("a9c1e0de-1d9f-4e7a-8b2c-9f0e1d2c3b4a")
 
@@ -248,12 +287,12 @@ class IdentityProvider:
                verify_aud: Optional[bool] = None) -> Dict[str, Any]:
         """The token's claims, checked against `key`: signature, issuer, expiry, and the audience
         (`audience`, else the provider's; `verify_aud` False skips it, for a caller that checks the
-        audience itself). Raises on anything invalid."""
+        audience itself). Raises on anything invalid. The key is built once and reused (_built_key)."""
         from jose import jwt
 
         aud = audience or self.audience
         check_aud = bool(aud) if verify_aud is None else verify_aud
-        return jwt.decode(token, dict(key), algorithms=list(ALGORITHMS), issuer=self.issuer,
+        return jwt.decode(token, _built_key(key, token), algorithms=list(ALGORITHMS), issuer=self.issuer,
                           audience=aud if check_aud else None, options={"verify_aud": check_aud})
 
     def subject_of(self, claims: Mapping[str, Any]) -> Optional[str]:

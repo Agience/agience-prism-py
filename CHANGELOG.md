@@ -6,6 +6,15 @@ All notable changes to `agience-prism` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-18
+
+### Added
+- `prism.trust.slip`: a permission slip, a person's signed statement of what someone may do, on what, until when and how often, checked offline from public keys alone. A person signs with a passkey (a WebAuthn assertion over the slip's digest); a holder hands on only a narrower slip under its own Ed25519 key. A slip may name the one request it permits (`does`) and when it starts (`from`); a decline and a revoke are slips too, and `verify` refuses a slip whose grantor's revoke it holds, with every slip handed on from it. `published_keys` reads a person's passkey keys as Origin publishes them. Needs the `trust` extra.
+
+### Changed
+- A provider's token check builds each signing key once and reuses it, so a store no longer spends CPU rebuilding the issuer's RSA key on every request.
+- CONTRIBUTING.md gives the install and test commands for a fresh checkout, and CLAUDE.md briefs an agent that works on this repository.
+
 ## [0.1.15] - 2026-12-12
 
 ### Changed
@@ -60,7 +69,7 @@ All notable changes to `agience-prism` are recorded here. The format follows
 ## [0.1.11] - 2026-11-10
 
 ### Fixed
-- The sign-in bounds poller reads the bounds itself before its first decision (BUG-032). It starts on first use and refused every token until that first poll landed, so the first call a persona took after its process started was refused as "issued before its sign-in bound" (Iris, on every first call after a Chorus restart). A first poll that fails still fails closed; a poll answer that is no bounds document is ignored as unverified.
+- The sign-in bounds poller reads the bounds itself before its first decision. It starts on first use and refused every token until that first poll landed, so the first call a persona took after its process started was refused as "issued before its sign-in bound" (Iris, on every first call after a Chorus restart). A first poll that fails still fails closed; a poll answer that is no bounds document is ignored as unverified.
 
 ## [0.1.10] - 2026-11-09
 

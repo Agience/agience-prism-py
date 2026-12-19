@@ -137,3 +137,33 @@ def test_each_adapter_is_named_only_in_its_own_module_and_imports_no_vendor_libr
             mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
                     else [node.module or ""] if isinstance(node, ast.ImportFrom) and not node.level else [])
             assert not any(m.split(".")[0].startswith(tuple(adapters)) for m in mods), (p, mods)
+
+
+def test_a_key_is_built_once_and_reused_for_each_token_it_checks(keypair, monkeypatch):
+    """Building an RSA key from its JWK cost 13% of a store's CPU when it ran on every request: decode
+    builds a key once per key and algorithm, and a rotated key is built anew."""
+    from jose import jwk as J
+    from jose.backends.base import Key
+
+    pem, pub = keypair
+    tokens = {sub: _token(pem, iss="https://idp.example", aud="agience", sub=sub) for sub in ("u1", "u2", "u3")}
+    built = []
+    real = J.construct
+
+    def counting(key, alg=None):  # counts only decode's builds: the tokens are signed before it is in place
+        if not isinstance(key, Key):
+            built.append(alg)
+        return real(key, alg)
+    monkeypatch.setattr(J, "construct", counting)
+    I._BUILT.clear()
+    p = provider_for({"issuer": "https://idp.example", "audience": "agience"})
+    for sub, token in tokens.items():
+        assert p.decode(token, pub)["sub"] == sub
+    assert built == ["RS256"], "one build for three requests"
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rotated = {**real(other.public_key().public_bytes(serialization.Encoding.PEM,
+                                                      serialization.PublicFormat.SubjectPublicKeyInfo).decode(),
+                      "RS256").to_dict(), "kid": "k1"}
+    with pytest.raises(Exception):
+        p.decode(tokens["u1"], rotated)
+    assert len(built) == 2, "a rotated key is built anew, and the old token fails against it"

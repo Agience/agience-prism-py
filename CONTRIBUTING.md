@@ -1,5 +1,15 @@
 # Contributing to Agience Prism (Python)
 
+## Build and test
+
+No keys or services are needed. [CLAUDE.md](CLAUDE.md) is the brief for a contributor's agent, with
+where the design lives.
+
+```bash
+pip install -e '.[trust,host,server,cli,vector,bridge]' pytest
+python -m pytest -q
+```
+
 ## Contributing
 
 Fork, branch from `main`, sign off every commit (`git commit -s`) to certify the
