@@ -6,6 +6,12 @@ All notable changes to `agience-prism` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-20
+
+### Changed
+
+- The ledger's rule for a narrowed delegation admits, under `mantle:home` (a person's sign-in narrowed to Mantle's home routes), the root of the person's own master key, decided as for the person; any other root, and any grant or edge, stays refused.
+
 ## [0.1.16] - 2026-12-18
 
 ### Added

@@ -1281,13 +1281,16 @@ def _a_root(rc: "Reach", principal: str) -> bool:
 
 
 def _decide_narrowed(rc: Reach, ctx: Context, b: dict) -> Optional[str]:
-    """Ember's narrowed delegation acts for its person only in its scopes:
+    """A person's narrowed delegation acts for them only in its scopes:
     `ember:memory` creates a member in the person's own memory collection (the creation edge and
     the member's creation grant, in the same batch). Ember never makes the memory collection (the
     person's own token does, at sign-in), never makes
     or changes any other grant (sharing is the person's own act, in their own session), and never
-    opens a key."""
+    opens a key. `mantle:home` (mantle-login's sign-in, enrolling the person's home node) registers
+    the root of the person's own master key, as their own token would, and nothing else."""
     actor, kind = ctx.actor, b["kind"]
+    if "mantle:home" in ctx.scopes and kind == "root" and b["principal_id"] == actor:
+        return _decide_root(rc, ctx, b)
     mid = memory_collection_id(actor)
     memory = "ember:memory" in ctx.scopes
     if memory and kind == "edge.add" and b["src"] == mid and b["origin"] \

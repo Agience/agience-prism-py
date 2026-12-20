@@ -21,9 +21,11 @@ A slip carries:
               commit's and no other
 ``from``      when it starts (ISO 8601, UTC): not before
 ``revokes``   the digest of the slip it ends, on a revoke
+``assurance`` how the person confirmed it: ``{"act", "session_age"}``, the act `tap`, `passkey` or
+              `biometric` (`ACTS`) and the age in seconds of the session they acted in
 ``sig``       the grantor's signature over everything above
 
-``does``, ``from`` and ``revokes`` are signed when set and absent otherwise, so a slip that names
+``does``, ``from``, ``revokes`` and ``assurance`` are signed when set and absent otherwise, so a slip that names
 none of them signs exactly the fields above them. A slip carrying any other field is refused: a
 condition the checker cannot read is a condition it cannot hold.
 
@@ -32,18 +34,30 @@ the request it answers (``does``, `decline`). A revoke permits nothing and names
 (``revokes``, `revoke`): a checker that holds a revoke signed by the ended slip's own grantor
 refuses that slip, and every slip handed on from it (`verify`'s ``revokes``).
 
-A person signs on their own device: ``sig`` is a WebAuthn assertion (``{"webauthn":
+A person approves with one gesture, by default a tap: Approve or Decline pressed in a session they
+are signed in to. The issuer they signed in with signs that slip (`issue`): ``sig`` is ``{"issuer":
+{"kid", "signature"}}``, RS256 or Ed25519 over the body by the issuer's published key, and the
+slip's ``assurance`` is ``tap`` with the session's age. A request that needs more names it
+(``needs``, `verify`), and the person confirms with a passkey instead.
+
+With a passkey, a person signs on their own device: ``sig`` is a WebAuthn assertion (``{"webauthn":
 {"credential_id", "authenticator_data", "client_data_json", "signature"}}``, each base64url)
 whose challenge is the slip's body digest (`challenge`), made by one of the person's passkeys,
 named by its credential id. The person's passkey public keys are the ones their Origin publishes
 (``GET /auth/passkey/keys/{person_id}``, read by `published_keys`), enrolled only by the person's
 own passkey ceremony there. No server holds that key, so neither a seat acting for the person nor a node can sign as them.
 The verifier checks the assertion offline: its type is ``webauthn.get``, its challenge is this
-slip's, the authenticator data names the relying party (``rp_id``) and says the person was present
-and verified, and the signature over the authenticator data and the client data's hash verifies
+slip's, the authenticator data names the relying party (``rp_id``) and says the person was present,
+and the signature over the authenticator data and the client data's hash verifies
 by the credential's key (P-256 or Ed25519). A slip a seat hands on is signed by the seat's own
 Ed25519 key (``sig`` hex): a seat has no passkey, and a handed-on slip only narrows a person's.
-The first link of a chain, the person's own approval, must be a WebAuthn assertion.
+The first link of a chain, the person's own approval, is an issuer's tap or a passkey's assertion.
+
+What the signature shows is the assurance the slip was given: an issuer's signature is a tap, an
+assertion is a passkey, and one whose authenticator says the person was verified (biometric or PIN)
+is biometric. A slip whose ``assurance`` claims more than its signature shows is refused. A request
+names what it needs as ``{"act", "session_age"}``: the slip's act ranks at least that (`ACTS`, least
+first), and a tap's session was no older than that many seconds.
 
 A use count is a bound the checker keeps: a signature cannot count, so whoever acts on a slip
 records each use against its digest and refuses one past ``uses``.
@@ -58,7 +72,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from prism.trust.ledger import ACTIONS
@@ -68,7 +82,9 @@ SLIP_CONTENT_TYPE = "application/vnd.agience.permission-slip+json"
 #: What a slip's signature always covers.
 FIELDS = ("grantor", "grantee", "on", "actions", "until", "uses", "parent")
 #: What it covers when set: the request it names, when it starts, and the slip it ends.
-CONDITIONS = ("does", "from", "revokes")
+CONDITIONS = ("does", "from", "revokes", "assurance")
+#: How a person confirms a slip, least first.
+ACTS = ("tap", "passkey", "biometric")
 #: Every field a checker reads; a slip with any other is refused.
 KNOWN = frozenset(FIELDS + CONDITIONS + ("sig",))
 
@@ -176,7 +192,7 @@ def attach(slip: Dict, credential_id: str, authenticator_data: str, client_data_
                                                 "signature": signature}}}
 
 
-def _verify_webauthn(slip: Dict, key, rp_id: str) -> None:
+def _verify_webauthn(slip: Dict, key, rp_id: str) -> str:
     a = (slip.get("sig") or {}).get("webauthn") or {}
     try:
         auth = _unb64url(a["authenticator_data"])
@@ -189,8 +205,8 @@ def _verify_webauthn(slip: Dict, key, rp_id: str) -> None:
         raise SlipRefused("a slip's assertion is not for this slip")
     if len(auth) < 37 or auth[:32] != hashlib.sha256(rp_id.encode("utf-8")).digest():
         raise SlipRefused(f"a slip's assertion is not for {rp_id}")
-    if auth[32] & 0x05 != 0x05:
-        raise SlipRefused("a slip's assertion does not say the person was present and verified")
+    if not auth[32] & 0x01:
+        raise SlipRefused("a slip's assertion does not say the person was present")
     signed = auth + hashlib.sha256(client).digest()
     try:
         if isinstance(key, ec.EllipticCurvePublicKey):
@@ -199,6 +215,44 @@ def _verify_webauthn(slip: Dict, key, rp_id: str) -> None:
             key.verify(sig, signed)
     except (InvalidSignature, ValueError, TypeError) as e:
         raise SlipRefused(f"a slip does not verify as {slip.get('grantor')!r}'s passkey") from e
+    return "biometric" if auth[32] & 0x04 else "passkey"
+
+
+def _verify_by(key, signature: bytes, data: bytes) -> None:
+    if isinstance(key, rsa.RSAPublicKey):
+        key.verify(signature, data, padding.PKCS1v15(), hashes.SHA256())
+    else:
+        key.verify(signature, data)
+
+
+def issue(slip: Dict, key, kid: str, session_age: int) -> Dict:
+    """``slip`` as the issuer a person signed in with signs it for their tap in a session
+    ``session_age`` seconds old: ``key`` is the issuer's RSA or Ed25519 private key, published
+    under ``kid``."""
+    if not isinstance(session_age, int) or session_age < 0:
+        raise SlipRefused("a tap names its session's age in seconds")
+    body = _body({**slip, "assurance": {"act": "tap", "session_age": session_age}})
+    data = _canonical(body)
+    raw = (key.sign(data, padding.PKCS1v15(), hashes.SHA256())
+           if isinstance(key, rsa.RSAPrivateKey) else key.sign(data))
+    return {**body, "sig": {"issuer": {"kid": kid, "signature": _b64url(raw)}}}
+
+
+def issuer_keys(jwks: Dict) -> Dict[str, object]:
+    """The public keys in an issuer's published JWKS (``{"keys": [...]}``), by kid: RSA and Ed25519."""
+    out: Dict[str, object] = {}
+    for k in jwks.get("keys") or ():
+        try:
+            if k.get("kty") == "RSA":
+                out[k["kid"]] = rsa.RSAPublicNumbers(
+                    int.from_bytes(_unb64url(k["e"]), "big"),
+                    int.from_bytes(_unb64url(k["n"]), "big")).public_key()
+            elif k.get("kty") == "OKP" and k.get("crv") == "Ed25519":
+                from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+                out[k["kid"]] = Ed25519PublicKey.from_public_bytes(_unb64url(k["x"]))
+        except (KeyError, ValueError, TypeError):
+            continue
+    return out
 
 
 def sign(slip: Dict, key: Ed25519PrivateKey) -> Dict:
@@ -254,33 +308,78 @@ def published_keys(document: Dict) -> Dict[str, object]:
             for k in document.get("keys") or ()}
 
 
-def _signed(slip: Dict, public_key_of: Callable[[str, Optional[str]], object], rp_id: str) -> None:
-    """``slip``'s signature verifies by its grantor's key: a passkey's WebAuthn assertion for
-    ``rp_id``, or a seat's Ed25519 signature."""
+def _signed(slip: Dict, public_key_of: Callable[[str, Optional[str]], object], rp_id: str,
+            issuer_key_of: Optional[Callable[[str], object]] = None) -> Optional[str]:
+    """``slip``'s signature verifies: an issuer's for a tap (``issuer_key_of(kid)``), a passkey's
+    WebAuthn assertion for ``rp_id``, or a seat's Ed25519 signature by its grantor's key. Answers
+    the act it shows (`ACTS`), None for a seat's. A stated ``assurance`` above it is refused."""
     sig = slip.get("sig")
+    act = _act(slip, public_key_of, rp_id, issuer_key_of, sig)
+    stated = slip.get("assurance")
+    if stated is not None:
+        if not (isinstance(stated, dict) and set(stated) == {"act", "session_age"}
+                and stated["act"] in ACTS and isinstance(stated["session_age"], int)
+                and stated["session_age"] >= 0):
+            raise SlipRefused("assurance names its act and its session's age in seconds")
+        if act is None or ACTS.index(stated["act"]) > ACTS.index(act):
+            raise SlipRefused(f"a slip claims {stated['act']} but its signature shows {act}")
+    elif act == "tap":
+        raise SlipRefused("an issuer's slip names the session it was tapped in")
+    return act
+
+
+def _act(slip: Dict, public_key_of, rp_id: str, issuer_key_of, sig) -> Optional[str]:
+    if isinstance(sig, dict) and "issuer" in sig:
+        i = sig.get("issuer") or {}
+        try:
+            get = issuer_key_of.__getitem__ if isinstance(issuer_key_of, dict) else issuer_key_of
+            key = (get or {}.__getitem__)(str(i.get("kid")))
+        except KeyError as e:
+            raise SlipRefused(f"no published issuer key {i.get('kid')!r}") from e
+        try:
+            _verify_by(key, _unb64url(str(i.get("signature") or "")), _canonical(_body(slip)))
+        except (InvalidSignature, ValueError, TypeError) as e:
+            raise SlipRefused("a slip does not verify as its issuer's") from e
+        return "tap"
     try:
         credential = (sig.get("webauthn") or {}).get("credential_id") if isinstance(sig, dict) else None
         key = public_key_of(slip["grantor"], credential)
     except KeyError as e:
         raise SlipRefused(f"no public key for {slip.get('grantor')!r}") from e
     if isinstance(sig, dict):
-        _verify_webauthn(slip, key, rp_id)
-    elif isinstance(sig, str):
+        return _verify_webauthn(slip, key, rp_id)
+    if isinstance(sig, str):
         try:
             key.verify(bytes.fromhex(sig), _canonical(_body(slip)))
         except (InvalidSignature, ValueError, TypeError) as e:
             raise SlipRefused(f"a slip does not verify as {slip.get('grantor')!r}'s") from e
-    else:
-        raise SlipRefused("a slip is not signed")
+        return None
+    raise SlipRefused("a slip is not signed")
+
+
+def _meets(act: Optional[str], stated: Optional[Dict], needs: Optional[Dict]) -> None:
+    if not needs:
+        return
+    want = needs.get("act") or ACTS[0]
+    if want not in ACTS:
+        raise SlipRefused(f"a request needs {want!r}, which no slip can give")
+    if act is None or ACTS.index(act) < ACTS.index(want):
+        raise SlipRefused(f"the request needs {want}; the slip was given {act}")
+    limit = needs.get("session_age")
+    if act == "tap" and limit is not None and (stated or {}).get("session_age", limit + 1) > limit:
+        raise SlipRefused(f"the request needs a session at most {limit} s old")
 
 
 def verify(chain: Sequence[Dict], public_key_of: Callable[[str, Optional[str]], object], rp_id: str,
-           now: Optional[datetime] = None, revokes: Iterable[Dict] = ()) -> Dict:
+           now: Optional[datetime] = None, revokes: Iterable[Dict] = (), *,
+           issuer_key_of: Optional[Callable[[str], object]] = None,
+           needs: Optional[Dict] = None) -> Dict:
     """The last slip of ``chain`` when the chain grants: the first is the approving person's own
     (no parent), each later one is handed on from the one before and narrows it, every signature
     verifies by its grantor's public key (``public_key_of(grantor, credential_id)``: the named
     passkey's P-256 or Ed25519 key for a person, or with credential_id None a seat's Ed25519 key),
-    the first as a WebAuthn assertion for ``rp_id``, each carries only fields a checker reads, each
+    the first as an issuer's tap (``issuer_key_of(kid)``) or a WebAuthn assertion for ``rp_id``,
+    given at least the assurance ``needs`` names (`_meets`), each carries only fields a checker reads, each
     has started and none has ended, and none is ended by a revoke in ``revokes`` signed by its own
     grantor. Else `SlipRefused`. Nothing here reads a store or a network: the keys are the whole
     check."""
@@ -293,8 +392,10 @@ def verify(chain: Sequence[Dict], public_key_of: Callable[[str, Optional[str]], 
     for i, slip in enumerate(links):
         _readable(slip)
         if i == 0 and not isinstance(slip.get("sig"), dict):
-            raise SlipRefused("the person's own slip is signed by their passkey")
-        _signed(slip, public_key_of, rp_id)
+            raise SlipRefused("the person's own slip is a tap or their passkey's")
+        act = _signed(slip, public_key_of, rp_id, issuer_key_of)
+        if i == 0:
+            _meets(act, slip.get("assurance"), needs)
         if i:
             _narrows(links[i - 1], slip)
         if slip.get("from") is not None and _when(slip["from"]) > now:
@@ -308,7 +409,7 @@ def verify(chain: Sequence[Dict], public_key_of: Callable[[str, Optional[str]], 
             continue
         try:
             _readable(r)
-            _signed(r, public_key_of, rp_id)
+            _signed(r, public_key_of, rp_id, issuer_key_of)
         except SlipRefused:
             continue
         raise SlipRefused(f"a slip was revoked by {r['grantor']!r}")
@@ -317,11 +418,13 @@ def verify(chain: Sequence[Dict], public_key_of: Callable[[str, Optional[str]], 
 
 def allows(chain: Sequence[Dict], public_key_of: Callable[[str, Optional[str]], object], rp_id: str, who: str,
            action: str, on: str, now: Optional[datetime] = None, *, request: Optional[Dict] = None,
-           revokes: Iterable[Dict] = ()) -> bool:
+           revokes: Iterable[Dict] = (), issuer_key_of: Optional[Callable[[str], object]] = None,
+           needs: Optional[Dict] = None) -> bool:
     """Whether ``chain`` lets ``who`` do ``action`` on ``on`` now, for ``request`` (`does`) when the
-    slip names one, with none of it ended by a revoke in ``revokes``."""
+    slip names one, given at least the assurance ``needs`` names, with none of it ended by a revoke
+    in ``revokes``."""
     try:
-        last = verify(chain, public_key_of, rp_id, now, revokes)
+        last = verify(chain, public_key_of, rp_id, now, revokes, issuer_key_of=issuer_key_of, needs=needs)
     except SlipRefused:
         return False
     if last.get("does") is not None and last["does"] != request:

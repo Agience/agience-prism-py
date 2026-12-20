@@ -2,7 +2,7 @@
 with their own passkey (a WebAuthn assertion over the slip); whoever acts on it checks the
 signature from public keys alone, offline. A holder hands on only a narrower slip, signed by its
 own key; a wider one, an ended one, a tampered one, one signed by the wrong key, one for another
-site and one the person did not verify are refused. A passkey here is a P-256 key making the
+site and one the person was not present for are refused. A passkey here is a P-256 key making the
 assertion a browser would."""
 from __future__ import annotations
 
@@ -85,12 +85,12 @@ def test_a_tampered_or_wrongly_signed_slip_is_refused(keys):
 
 def test_the_person_s_own_slip_is_their_passkey_s_and_for_this_site(keys):
     body = slip.make("alice", "deployment", "release-1", ["invoke"], LATER)
-    with pytest.raises(slip.SlipRefused, match="passkey"):
+    with pytest.raises(slip.SlipRefused, match="tap or their passkey"):
         slip.verify([slip.sign(body, keys["deployment"])], _public(keys), RP, NOW)
     with pytest.raises(slip.SlipRefused, match="not for"):
         slip.verify([passkey_sign(body, keys["alice"], rp="evil.test")], _public(keys), RP, NOW)
-    with pytest.raises(slip.SlipRefused, match="present and verified"):
-        slip.verify([passkey_sign(body, keys["alice"], flags=0x01)], _public(keys), RP, NOW)
+    with pytest.raises(slip.SlipRefused, match="was present"):
+        slip.verify([passkey_sign(body, keys["alice"], flags=0x04)], _public(keys), RP, NOW)
     other = slip.make("alice", "deployment", "release-2", ["invoke"], LATER)
     with pytest.raises(slip.SlipRefused, match="not for this slip"):
         slip.verify([passkey_sign(body, keys["alice"], challenge=slip.challenge(other))],

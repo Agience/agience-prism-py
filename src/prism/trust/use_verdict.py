@@ -53,8 +53,10 @@ VERDICT_TTL = 60
 SKEW = 5
 
 #: The platform purposes a secret may be used on, by system delegation scope, and the one persona
-#: that carries each out. Every other system delegation uses no secret.
-SYSTEM_SCOPES: Dict[str, str] = {"platform.email.send": "iris"}
+#: that carries each out. Every other system delegation uses no secret. `platform.credential.use`
+#: is the platform's own credentials (its mail sender, its OAuth clients), each used only where it
+#: names (`allowed_endpoints`).
+SYSTEM_SCOPES: Dict[str, str] = {"platform.credential.use": "iris"}
 
 #: The claim naming each grant that decided a verdict.
 GRANT_CLAIMS = ("invoke_card", "invoke_credential", "read")
